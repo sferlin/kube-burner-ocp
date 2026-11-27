@@ -43,21 +43,23 @@ import (
 )
 
 // raLatencyBCC measures end-to-end latency for BGP Cloud Connector (BCC) route advertisement from OpenShift to cloud route servers.
-// Supports AWS VPC Route Server and Azure Route Server. It tracks up to nine timestamps (T0-T5) for each BGPRouting CR:
+// Supports AWS VPC Route Server, Azure Route Server and GCP Cloud Router. It tracks up to nine timestamps (T0-T5) for each BGPRouting CR:
 //
 // T0: BGPRouting condition NetworkCreated becomes True (the BGP Cloud Connector created its CUDN)
 // T0.5: BGPRouting condition RouteAdvertisementsCreated becomes True (the shared RouteAdvertisements exist)
-// T1: Route appears in the Route Server RIB (AWS routing database / learned routes of the first Azure BGP peer)
-// T1.5: Route appears in the RIB from every BGP peer (AWS routing database entries / Azure learned routes)
-// T2: Route becomes active for forwarding (AWS Route Server FIB / Azure NIC effective routes)
-// T3: Route appears in the cloud route table (AWS VPC route tables / effective routes of the first Azure BGP peer NIC)
-// T3.5: Route appears in all route tables (AWS: route server installation status / Azure: every BGP peer NIC)
+// T1: Route appears in the Route Server RIB (AWS routing database / learned routes of the first Azure or GCP BGP peer)
+// T1.5: Route appears in the RIB from every BGP peer (AWS routing database entries / Azure and GCP learned routes)
+// T2: Route becomes active for forwarding (AWS Route Server FIB / Azure NIC effective routes / GCP VPC dynamic routes)
+// T3: Route appears in the cloud route table (AWS VPC route tables / effective routes of the first Azure BGP peer NIC /
+// GCP VPC dynamic routes via the first BGP peer)
+// T3.5: Route appears in all route tables (AWS: route server installation status / Azure: every BGP peer NIC /
+// GCP: dynamic routes via every BGP peer)
 // T4: Pod receives its CUDN IP address and enters Running state
 // T5: Pod becomes network-reachable (first successful ICMP ping)
 //
 // Measurements are keyed by BGPRouting name and hold, per timestamp, the latency of each of its subnets.
 // kube-burner aggregates them across BGPRoutings into one quantile per timestamp.
-// Azure exposes no Route Server FIB state, so T2 is recorded together with T3.
+// Azure and GCP expose no Route Server FIB state, so T2 is recorded together with T3.
 const (
 	raLatencyBCCMeasurement          = "raLatencyBCCMeasurement"
 	raLatencyBCCQuantilesMeasurement = "raLatencyBCCQuantilesMeasurement"

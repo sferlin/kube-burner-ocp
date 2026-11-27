@@ -25,7 +25,7 @@ import (
 // RouteInfo represents a cloud-agnostic route in a Route Server's routing database.
 type RouteInfo struct {
 	Prefix string // CIDR block (e.g., "10.0.0.0/16")
-	InFIB  bool   // Whether the route is active in the FIB (AWS only; Azure exposes no FIB state)
+	InFIB  bool   // Whether the route is active in the FIB (AWS only; Azure and GCP expose no FIB state)
 
 	// Per-BGP-peer sightings; zero when the provider does not report them.
 	FirstSeen time.Time // first peer that reported the route
@@ -33,13 +33,14 @@ type RouteInfo struct {
 }
 
 // BCCRouteServerProvider defines the interface for cloud-specific Route Server operations.
-// Implementations exist for AWS Route Server and Azure Route Server.
+// Implementations exist for AWS Route Server, Azure Route Server and GCP Cloud Router.
 type BCCRouteServerProvider interface {
 	// GetRoutes retrieves all routes from the Route Server's routing database.
 	GetRoutes(ctx context.Context) ([]RouteInfo, error)
 
 	// CheckRouteTables checks which subnets are present in cloud-specific routing resources.
 	// For AWS: the route tables of the provider's VPC. For Azure: the effective routes of every BGP peer NIC.
+	// For GCP: the dynamic routes the Cloud Router programs into its VPC, per BGP peer next hop.
 	CheckRouteTables(ctx context.Context, subnets []string) (map[string]RouteTableStatus, error)
 
 	// ReportsFIB reports whether GetRoutes returns the Route Server's FIB state (T2) and route table
@@ -88,7 +89,7 @@ func (s sightings) span(prefix string, total int) (first, all time.Time) {
 }
 
 // ValidateConnectivity tests a Route Server provider's connectivity.
-// cloud is the provider name (aws, azure) for logging purposes.
+// cloud is the provider name (aws, azure, gcp) for logging purposes.
 func ValidateConnectivity(cloud string, provider BCCRouteServerProvider) error {
 	ctx := context.Background()
 	routes, err := provider.GetRoutes(ctx)

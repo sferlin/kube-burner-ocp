@@ -52,7 +52,7 @@ func cleanupBCCResources(ctx context.Context, labelSelector string) {
 }
 
 // NewUdnBgpBCC creates the BGP Cloud Connector variant of the udn-bgp workload.
-// It supports AWS VPC Route Server and Azure Route Server.
+// It supports AWS VPC Route Server, Azure Route Server and GCP Cloud Router.
 func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 	var (
 		iterations      int
@@ -68,6 +68,12 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 		azureSubscriptionID  string
 		azureResourceGroup   string
 		azureRouteServerName string
+
+		// GCP-specific settings
+		gcpProject     string
+		gcpRegion      string
+		gcpCloudRouter string
+		gcpAPIQPS      float64
 
 		// Created and validated once in PreRunE, then shared with the measurement
 		routeProvider utils.BCCRouteServerProvider
@@ -102,8 +108,17 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 					return fmt.Errorf("invalid Azure configuration (check credentials, subscription, resource group, and route server name): %w", err)
 				}
 				routeProvider = provider
+			case "gcp":
+				if gcpProject == "" || gcpRegion == "" || gcpCloudRouter == "" {
+					return fmt.Errorf("--gcp-project, --gcp-region, and --gcp-cloud-router are required")
+				}
+				provider, err := utils.NewGCPCloudRouterProvider(gcpProject, gcpRegion, gcpCloudRouter, gcpAPIQPS)
+				if err != nil {
+					return fmt.Errorf("invalid GCP configuration (check credentials, project, region, and Cloud Router name): %w", err)
+				}
+				routeProvider = provider
 			default:
-				return fmt.Errorf("unsupported cloud provider: %s (must be aws or azure)", cloudProvider)
+				return fmt.Errorf("unsupported cloud provider: %s (must be aws, azure, or gcp)", cloudProvider)
 			}
 			if err := utils.ValidateConnectivity(cloudProvider, routeProvider); err != nil {
 				return err
@@ -133,7 +148,7 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 	}
 	cmd.Flags().IntVar(&iterations, "iterations", 10, fmt.Sprintf("%v iterations", variant))
 	cmd.Flags().StringSliceVar(&metricsProfiles, "metrics-profile", []string{"metrics.yml"}, "Comma separated list of metrics profiles to use")
-	cmd.Flags().StringVar(&cloudProvider, "cloud-provider", "aws", "Cloud provider: aws or azure")
+	cmd.Flags().StringVar(&cloudProvider, "cloud-provider", "aws", "Cloud provider: aws, azure, or gcp")
 
 	// AWS-specific flags
 	cmd.Flags().StringVar(&awsRegion, "aws-region", "", "[AWS] AWS region containing the Route Server")
@@ -144,5 +159,11 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 	cmd.Flags().StringVar(&azureSubscriptionID, "azure-subscription-id", "", "[Azure] Azure subscription ID")
 	cmd.Flags().StringVar(&azureResourceGroup, "azure-resource-group", "", "[Azure] Resource group of the Azure Route Server (not the ARO cluster resource group)")
 	cmd.Flags().StringVar(&azureRouteServerName, "azure-route-server-name", "", "[Azure] Azure Route Server name")
+
+	// GCP-specific flags
+	cmd.Flags().StringVar(&gcpProject, "gcp-project", "", "[GCP] GCP project ID of the Cloud Router")
+	cmd.Flags().StringVar(&gcpRegion, "gcp-region", "", "[GCP] GCP region of the Cloud Router")
+	cmd.Flags().StringVar(&gcpCloudRouter, "gcp-cloud-router", "", "[GCP] Cloud Router name (peering with the cluster nodes as NCC router appliances)")
+	cmd.Flags().Float64Var(&gcpAPIQPS, "gcp-api-qps", 10, "[GCP] Maximum Compute API requests per second, shared by all BGP session and route status polls")
 	return cmd
 }
