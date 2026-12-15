@@ -40,6 +40,15 @@ type fakeCloudRouter struct {
 	down       map[string]bool     // BGP sessions reported DOWN
 	removed    map[string]bool     // BGP sessions deleted from the Cloud Router: absent from the status, not listable
 	noStatus   bool                // report no session states at all
+	netProject string              // project of the VPC network if not the router's (Shared VPC)
+	routing    string              // VPC dynamic routing mode; the network is not found if empty
+}
+
+func (f *fakeCloudRouter) networkProject() string {
+	if f.netProject != "" {
+		return f.netProject
+	}
+	return "proj"
 }
 
 // routerApplianceSessions are the enabled router appliance sessions of the fake Cloud Router.
@@ -50,9 +59,15 @@ func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	var body any
 	switch r.URL.Path {
+	case "/compute/v1/projects/" + f.networkProject() + "/global/networks/vpc":
+		if f.routing == "" {
+			http.NotFound(w, r)
+			return
+		}
+		body = map[string]any{"name": "vpc", "routingConfig": map[string]string{"routingMode": f.routing}}
 	case gcpRouterPath:
 		body = map[string]any{
-			"network": "https://www.googleapis.com/compute/v1/projects/proj/global/networks/vpc",
+			"network": "https://www.googleapis.com/compute/v1/projects/" + f.networkProject() + "/global/networks/vpc",
 			"bgpPeers": []map[string]string{
 				// Two sessions per node, both with the node IP as peer IP
 				{"name": "node-a-0", "peerIpAddress": "10.0.0.2", "routerApplianceInstance": "node-a"},
@@ -128,6 +143,18 @@ func TestGCPDiscoverPeers(t *testing.T) {
 	}
 	if want := []string{"10.0.0.2", "10.0.0.3"}; !slices.Equal(p.peerNextHops, want) {
 		t.Errorf("peerNextHops = %v, want %v", p.peerNextHops, want)
+	}
+	// The routing mode is only logged: a network that cannot be read does not fail the provider
+	if p.routingMode != "" {
+		t.Errorf("routingMode = %q for an unreadable network, want empty", p.routingMode)
+	}
+}
+
+func TestGCPRoutingMode(t *testing.T) {
+	// Shared VPC: the network lives in the host project named in the router's network URL
+	p := newTestGCPProvider(t, &fakeCloudRouter{netProject: "host", routing: "GLOBAL"})
+	if p.networkProject != "host" || p.routingMode != "GLOBAL" {
+		t.Errorf("networkProject %q, routingMode %q; want host, GLOBAL", p.networkProject, p.routingMode)
 	}
 }
 

@@ -61,6 +61,8 @@ type GCPCloudRouterProvider struct {
 
 	// Discovered once at startup from the Cloud Router
 	network        string            // VPC network the Cloud Router belongs to
+	networkProject string            // project of the VPC network (the host project with Shared VPC)
+	routingMode    string            // VPC dynamic routing mode (REGIONAL or GLOBAL); empty if it could not be read
 	peers          []string          // router appliance BGP session names
 	peerNextHops   []string          // distinct router appliance IPs, the next hops of the dynamic routes they advertise
 	sessionNextHop map[string]string // BGP session -> its router appliance IP
@@ -128,6 +130,7 @@ func newGCPCloudRouterProvider(projectID, region, routerName string, apiQPS floa
 	}
 	log.Infof("Using %d BGP sessions to %d router appliances of Cloud Router %s in VPC %s: %s",
 		len(p.peers), len(p.peerNextHops), routerName, p.network, strings.Join(p.peerNextHops, ", "))
+	p.logRoutingMode(ctx, opts...)
 	if rounds := apiQPS / float64(len(p.peers)+1); rounds < 1 {
 		log.Warnf("--gcp-api-qps %v allows %.2f learned route polls per second when all %d BGP sessions change at once (e.g. during a CUDN creation burst); T1/T1.5 resolution is then ~%v",
 			apiQPS, rounds, len(p.peers), time.Duration(float64(time.Second)/rounds).Round(time.Millisecond))
@@ -146,6 +149,11 @@ func (p *GCPCloudRouterProvider) discoverPeers(ctx context.Context) error {
 		return fmt.Errorf("failed to read Cloud Router %s: %w", p.routerPath(), err)
 	}
 	p.network = path.Base(router.GetNetwork())
+	p.networkProject = p.projectID
+	parts := strings.Split(router.GetNetwork(), "/") // .../projects/<project>/global/networks/<network>
+	if i := slices.Index(parts, "projects"); i >= 0 && i+1 < len(parts) {
+		p.networkProject = parts[i+1]
+	}
 
 	nextHops := map[string]bool{}
 	for _, peer := range router.GetBgpPeers() {
@@ -165,6 +173,36 @@ func (p *GCPCloudRouterProvider) discoverPeers(ctx context.Context) error {
 	slices.Sort(p.peers)
 	slices.Sort(p.peerNextHops)
 	return nil
+}
+
+// logRoutingMode reads and logs the VPC's dynamic routing mode, which decides where the Cloud Router programs its
+// dynamic routes: bestRoutes, and so T3/T3.5, only covers the Cloud Router's own region. The mode only informs the
+// reader of the results, so failing to read it is a warning.
+func (p *GCPCloudRouterProvider) logRoutingMode(ctx context.Context, opts ...option.ClientOption) {
+	networks, err := compute.NewNetworksRESTClient(ctx, opts...)
+	if err != nil {
+		log.Warnf("Cannot read the dynamic routing mode of VPC %s: %v", p.network, err)
+		return
+	}
+	defer networks.Close()
+	if err := p.limiter.Wait(ctx); err != nil {
+		log.Warnf("Cannot read the dynamic routing mode of VPC %s: %v", p.network, err)
+		return
+	}
+	network, err := networks.Get(ctx, &computepb.GetNetworkRequest{Project: p.networkProject, Network: p.network})
+	if err != nil {
+		log.Warnf("Cannot read the dynamic routing mode of VPC %s (needs compute.networks.get on project %s): %v", p.network, p.networkProject, err)
+		return
+	}
+	p.routingMode = network.GetRoutingConfig().GetRoutingMode()
+	switch p.routingMode {
+	case computepb.NetworkRoutingConfig_GLOBAL.String():
+		log.Infof("VPC %s dynamic routing mode is GLOBAL: routes are also programmed in other regions, but T3/T3.5 only cover region %s", p.network, p.region)
+	case computepb.NetworkRoutingConfig_REGIONAL.String():
+		log.Infof("VPC %s dynamic routing mode is REGIONAL: routes are programmed only in region %s, which T3/T3.5 cover", p.network, p.region)
+	default:
+		log.Infof("VPC %s dynamic routing mode is %q; T3/T3.5 only cover region %s", p.network, p.routingMode, p.region)
+	}
 }
 
 // routerPath returns the Cloud Router's identifier for log and error messages.
