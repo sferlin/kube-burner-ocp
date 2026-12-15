@@ -17,11 +17,13 @@ package utils
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/api/option"
 )
@@ -33,6 +35,8 @@ type fakeCloudRouter struct {
 	mu         sync.Mutex
 	learned    map[string][]string // BGP session -> learned prefixes
 	bestRoutes []map[string]string // destRange, nextHopIp
+	routerBest []map[string]string // bestRoutesForRouter: destRange, nextHopIp
+	listCalls  map[string]int      // BGP session -> listBgpRoutes calls
 }
 
 func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -54,13 +58,23 @@ func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	case gcpRouterPath + "/getRouterStatus":
-		body = map[string]any{"result": map[string]any{"bestRoutes": f.bestRoutes}}
+		var peerStatus []map[string]any
+		for peer, prefixes := range f.learned {
+			peerStatus = append(peerStatus, map[string]any{"name": peer, "numLearnedRoutes": len(prefixes)})
+		}
+		body = map[string]any{"result": map[string]any{
+			"bestRoutes": f.bestRoutes, "bestRoutesForRouter": f.routerBest, "bgpPeerStatus": peerStatus,
+		}}
 	case gcpRouterPath + "/listBgpRoutes":
 		q := r.URL.Query()
 		if q.Get("routeType") != "LEARNED" || q.Get("addressFamily") != "IPV4" {
 			http.Error(w, "unexpected query "+r.URL.RawQuery, http.StatusBadRequest)
 			return
 		}
+		if f.listCalls == nil {
+			f.listCalls = map[string]int{}
+		}
+		f.listCalls[q.Get("peer")]++
 		var result []map[string]any
 		for _, prefix := range f.learned[q.Get("peer")] {
 			result = append(result, map[string]any{"destination": map[string]string{"prefix": prefix}})
@@ -135,9 +149,74 @@ func TestGCPGetRoutes(t *testing.T) {
 	}
 
 	p.Reset()
-	if len(p.ribSeen) != 0 {
-		t.Errorf("Reset kept sightings: %v", p.ribSeen)
+	if len(p.ribSeen) != 0 || len(p.learned) != 0 || len(p.learnedCount) != 0 || !p.lastFullList.IsZero() {
+		t.Errorf("Reset kept sightings or listings: ribSeen %v, learned %v, counts %v", p.ribSeen, p.learned, p.learnedCount)
 	}
+}
+
+func TestGCPGetRoutesChangeDetection(t *testing.T) {
+	fake := &fakeCloudRouter{learned: map[string][]string{
+		"node-a-0": {"172.16.0.0/16"},
+		"node-a-1": {"172.16.0.0/16"},
+		"node-b-0": {"172.16.0.0/16"},
+	}}
+	p := newTestGCPProvider(t, fake)
+	p.fullRelistEvery = time.Hour
+	getRoutes := func() map[string]RouteInfo {
+		t.Helper()
+		routes, err := p.GetRoutes(context.Background())
+		if err != nil {
+			t.Fatalf("GetRoutes: %v", err)
+		}
+		byPrefix := map[string]RouteInfo{}
+		for _, r := range routes {
+			byPrefix[r.Prefix] = r
+		}
+		return byPrefix
+	}
+	update := func(change func()) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		change()
+	}
+	wantCalls := func(want map[string]int) {
+		t.Helper()
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if !maps.Equal(fake.listCalls, want) {
+			t.Errorf("listBgpRoutes calls = %v, want %v", fake.listCalls, want)
+		}
+	}
+
+	// First round lists every session
+	if r := getRoutes()["172.16.0.0/16"]; r.AllSeen.IsZero() {
+		t.Errorf("172.16.0.0/16 learned from every session: got %+v", r)
+	}
+	wantCalls(map[string]int{"node-a-0": 1, "node-a-1": 1, "node-b-0": 1})
+
+	// Only the session whose count changed is listed again; the others keep their last listing
+	update(func() { fake.learned["node-a-0"] = append(fake.learned["node-a-0"], "172.17.0.0/16") })
+	byPrefix := getRoutes()
+	if r := byPrefix["172.17.0.0/16"]; r.FirstSeen.IsZero() || !r.AllSeen.IsZero() {
+		t.Errorf("172.17.0.0/16 learned from one session: got %+v", r)
+	}
+	if r := byPrefix["172.16.0.0/16"]; r.AllSeen.IsZero() {
+		t.Errorf("172.16.0.0/16 still learned from every session: got %+v", r)
+	}
+	wantCalls(map[string]int{"node-a-0": 2, "node-a-1": 1, "node-b-0": 1})
+
+	// A withdrawal and an addition in the same poll leave the count unchanged: missed until a full re-list
+	update(func() { fake.learned["node-b-0"] = []string{"172.18.0.0/16"} })
+	if _, ok := getRoutes()["172.18.0.0/16"]; ok {
+		t.Errorf("172.18.0.0/16 reported without a count change or full re-list")
+	}
+	wantCalls(map[string]int{"node-a-0": 2, "node-a-1": 1, "node-b-0": 1})
+
+	p.fullRelistEvery = 0
+	if r := getRoutes()["172.18.0.0/16"]; r.FirstSeen.IsZero() {
+		t.Errorf("172.18.0.0/16 after a full re-list: got %+v", r)
+	}
+	wantCalls(map[string]int{"node-a-0": 3, "node-a-1": 2, "node-b-0": 2})
 }
 
 func TestGCPCheckRouteTables(t *testing.T) {
@@ -179,5 +258,44 @@ func TestGCPCheckRouteTables(t *testing.T) {
 	}
 	if s := found["172.16.0.0/16"]; s.AllSeen.IsZero() || !s.AllSeen.After(s.FirstSeen) {
 		t.Errorf("172.16.0.0/16 via every node after a second poll: got %+v", s)
+	}
+}
+
+func TestGCPRouterBestRoutes(t *testing.T) {
+	fake := &fakeCloudRouter{routerBest: []map[string]string{
+		// Selected by the Cloud Router before it is programmed into the VPC
+		{"destRange": "172.16.0.0/16", "nextHopIp": "10.0.0.2"},
+		// Another region's Cloud Router peer: ignored
+		{"destRange": "172.17.0.0/16", "nextHopIp": "10.9.0.2"},
+	}}
+	p := newTestGCPProvider(t, fake)
+	subnets := []string{"172.16.0.0/16", "172.17.0.0/16"}
+	found, err := p.CheckRouteTables(context.Background(), subnets)
+	if err != nil {
+		t.Fatalf("CheckRouteTables: %v", err)
+	}
+	selected := p.routerBestSeen["172.16.0.0/16"]
+	if selected.IsZero() || !found["172.16.0.0/16"].FirstSeen.IsZero() {
+		t.Errorf("172.16.0.0/16 selected but not programmed: selected %v, got %+v", selected, found["172.16.0.0/16"])
+	}
+	if _, ok := p.routerBestSeen["172.17.0.0/16"]; ok {
+		t.Errorf("route via another region's next hop recorded")
+	}
+
+	// Programmed in the next poll: the bestRoutesForRouter sighting is kept and comes first
+	fake.mu.Lock()
+	fake.bestRoutes = []map[string]string{{"destRange": "172.16.0.0/16", "nextHopIp": "10.0.0.2"}}
+	fake.mu.Unlock()
+	found, err = p.CheckRouteTables(context.Background(), subnets)
+	if err != nil {
+		t.Fatalf("CheckRouteTables: %v", err)
+	}
+	if !p.routerBestSeen["172.16.0.0/16"].Equal(selected) || !found["172.16.0.0/16"].FirstSeen.After(selected) {
+		t.Errorf("172.16.0.0/16 programmed after it was selected: selected %v, got %+v", p.routerBestSeen["172.16.0.0/16"], found["172.16.0.0/16"])
+	}
+
+	p.Reset()
+	if len(p.routerBestSeen) != 0 {
+		t.Errorf("Reset kept bestRoutesForRouter sightings: %v", p.routerBestSeen)
 	}
 }
