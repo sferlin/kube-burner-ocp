@@ -80,7 +80,7 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 		gcpCloudRouter string
 		gcpAPIQPS      float64
 
-		// Peer removal for convergence testing (T6)
+		// Peer removal for convergence testing (T6); the BGP Cloud Connector deletes the node's peer on AWS, Azure and GCP
 		enablePeerRemoval bool
 		peerRemovalDelayS int
 
@@ -100,6 +100,9 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 			// to the interface directly would make routeProvider non-nil.
 			if pingIntervalMs <= 0 {
 				return fmt.Errorf("--ping-interval must be a positive number of milliseconds, got %d", pingIntervalMs)
+			}
+			if peerRemovalDelayS < 0 {
+				return fmt.Errorf("--peer-removal-delay must not be negative, got %d", peerRemovalDelayS)
 			}
 			var err error
 			if pingProtocol, err = measurements.ParsePingProtocol(pingProtocolFlag); err != nil {
@@ -167,7 +170,7 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 	cmd.Flags().IntVar(&pingIntervalMs, "ping-interval", 100, "Optional: milliseconds between probes of a pod that has not answered yet (T5). Probes run on a fixed schedule and a probe with no reply takes up to 1s, so spacing is never below ~1s")
 	cmd.Flags().StringSliceVar(&metricsProfiles, "metrics-profile", []string{"metrics.yml"}, "Comma separated list of metrics profiles to use")
 	cmd.Flags().StringVar(&cloudProvider, "cloud-provider", "aws", "Cloud provider: aws, azure, or gcp")
-	cmd.Flags().BoolVar(&enablePeerRemoval, "enable-peer-removal", false, "Remove one BGP peer after baseline T5 completes to measure route convergence (T6)")
+	cmd.Flags().BoolVar(&enablePeerRemoval, "enable-peer-removal", false, "After every pod answered (T5), remove the bgp-router label from one node, so its BGP peer is deleted from the Route Server or Cloud Router, and measure until every pod answers again (T6). The label is not restored")
 	cmd.Flags().IntVar(&peerRemovalDelayS, "peer-removal-delay", 30, "Seconds to wait after baseline T5 before removing a BGP peer (only used with --enable-peer-removal)")
 
 	// AWS-specific flags

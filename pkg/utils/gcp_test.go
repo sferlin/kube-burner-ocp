@@ -41,6 +41,7 @@ type fakeCloudRouter struct {
 	listCalls  map[string]int      // BGP session -> listBgpRoutes calls
 	down       map[string]bool     // BGP sessions reported DOWN
 	removed    map[string]bool     // BGP sessions deleted from the Cloud Router: absent from the status, not listable
+	deleted    map[string]bool     // BGP sessions still reported UP but no longer listable (deleted between the calls)
 	noStatus   bool                // report no session states at all
 	netProject string              // project of the VPC network if not the router's (Shared VPC)
 	routing    string              // VPC dynamic routing mode; the network is not found if empty
@@ -101,7 +102,7 @@ func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unexpected query "+r.URL.RawQuery, http.StatusBadRequest)
 			return
 		}
-		if f.removed[q.Get("peer")] {
+		if f.removed[q.Get("peer")] || f.deleted[q.Get("peer")] {
 			http.NotFound(w, r)
 			return
 		}
@@ -315,6 +316,29 @@ func TestGCPSessionStatus(t *testing.T) {
 	poll()
 	if len(p.upSessions) != len(routerApplianceSessions) {
 		t.Errorf("no session states reported: upSessions %v, want all sessions", p.upSessions)
+	}
+}
+
+func TestGCPSessionDeletedDuringRound(t *testing.T) {
+	fake := &fakeCloudRouter{
+		learned: map[string][]string{
+			"node-a-0": {"172.16.0.0/16"},
+			"node-a-1": {"172.16.0.0/16"},
+			"node-b-0": {"172.16.0.0/16"},
+		},
+		// Deleted by a BGP peer removal after getRouterStatus still reported it UP
+		deleted: map[string]bool{"node-b-0": true},
+	}
+	p := newTestGCPProvider(t, fake)
+	routes, err := p.GetRoutes(context.Background())
+	if err != nil {
+		t.Fatalf("GetRoutes with a session deleted during the round: %v", err)
+	}
+	if len(routes) != 1 || routes[0].AllSeen.IsZero() {
+		t.Errorf("172.16.0.0/16 from every remaining session: got %+v", routes)
+	}
+	if p.upSessions["node-b-0"] {
+		t.Errorf("deleted session still counted: %v", p.upSessions)
 	}
 }
 

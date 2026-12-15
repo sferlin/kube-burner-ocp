@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"path"
 	"slices"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"cloud.google.com/go/compute/apiv1/computepb"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/time/rate"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/protobuf/proto"
@@ -53,7 +55,8 @@ import (
 // it are logged at debug level, and again the ones that came late once it is complete, to tell which nodes lag.
 //
 // T1.5 and T3.5 count only the sessions (and their nodes) that getRouterStatus currently reports UP, so a session
-// that is down or removed, e.g. by a BGP peer removal test, does not block them.
+// that is down or removed, e.g. by the T6 BGP peer removal (--enable-peer-removal), does not block them. A session
+// deleted between the status call and its listing (listBgpRoutes 404) is skipped instead of failing the round.
 //
 // Credentials come from Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS or gcloud auth).
 // Only IPv4 routes are queried, since listBgpRoutes requires an address family.
@@ -252,6 +255,11 @@ func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, er
 			start := time.Now()
 			prefixes, err := p.learnedRoutes(ctx, peer)
 			at := time.Now().UTC()
+			if isGCPNotFound(err) {
+				// Deleted after the status call, e.g. by a BGP peer removal: not up, and not an error
+				p.dropSession(peer)
+				return
+			}
 			mu.Lock()
 			if err != nil {
 				errs = append(errs, err)
@@ -349,6 +357,23 @@ func (p *GCPCloudRouterProvider) updateSessions(status *computepb.RouterStatus) 
 	default:
 		log.Infof("BGP sessions counted for T1.5/T3.5: %d of %d up; down or removed: %s", len(up), len(p.peers), strings.Join(down, ", "))
 	}
+}
+
+// dropSession stops counting a session that no longer exists on the Cloud Router, until a later getRouterStatus
+// reports it UP again.
+func (p *GCPCloudRouterProvider) dropSession(peer string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.upSessions[peer] {
+		delete(p.upSessions, peer)
+		log.Infof("BGP session %s no longer exists on Cloud Router %s; not counted for T1.5/T3.5", peer, p.routerPath())
+	}
+}
+
+// isGCPNotFound reports whether err is a Compute API 404, e.g. for a BGP session that was deleted.
+func isGCPNotFound(err error) bool {
+	var apiErr *googleapi.Error
+	return errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound
 }
 
 // upPeers returns the sessions that count for T1.5, in order. Callers hold p.mu.
