@@ -42,10 +42,15 @@ import (
 //     per session as on Azure. Every session is listed in every round, so T1/T1.5 resolution is about
 //     (sessions + 1) / --gcp-api-qps.
 //   - T2: GCP exposes no Cloud Router FIB state, so ReportsFIB is false and T2 is recorded with T3.
+//     getRouterStatus bestRoutesForRouter (routes the Cloud Router selected) was tested as a T2 source, but in
+//     13 samples on a live cluster it never listed a route before bestRoutes did.
 //   - T3/T3.5: the dynamic routes the Cloud Router programmed into its VPC (routers.getRouterStatus
 //     bestRoutes), per next hop: T3 when the route is programmed via the first node, T3.5 via every node.
 //     bestRoutes only lists the best (ECMP) paths, so T3.5 assumes all nodes advertise with equal MED,
 //     as OVN-Kubernetes does.
+//
+// When T1.5 or T3.5 of a watched subnet lags its first sighting by gcpLateAfter, the sessions or nodes still missing
+// it are logged at debug level, and again the ones that came late once it is complete, to tell which nodes lag.
 //
 // T1.5 and T3.5 count only the sessions (and their nodes) that getRouterStatus currently reports UP, so a session
 // that is down or removed, e.g. by a BGP peer removal test, does not block them.
@@ -67,13 +72,26 @@ type GCPCloudRouterProvider struct {
 	peerNextHops   []string          // distinct router appliance IPs, the next hops of the dynamic routes they advertise
 	sessionNextHop map[string]string // BGP session -> its router appliance IP
 
-	mu             sync.Mutex
-	upSessions     map[string]bool      // sessions UP in the latest getRouterStatus; T1.5/T3.5 count only these
-	noneUp         bool                 // the latest getRouterStatus reported no session UP, so upSessions holds all
-	ribSeen        sightings            // prefix -> BGP session -> when its learned routes first contained the prefix
-	tableSeen      sightings            // subnet -> next hop -> when the VPC dynamic routes first contained it via that next hop
-	routerBestSeen map[string]time.Time // subnet -> when bestRoutesForRouter first contained it; only logged against T3
+	mu         sync.Mutex
+	upSessions map[string]bool      // sessions UP in the latest getRouterStatus; T1.5/T3.5 count only these
+	noneUp     bool                 // the latest getRouterStatus reported no session UP, so upSessions holds all
+	ribSeen    sightings            // prefix -> BGP session -> when its learned routes first contained the prefix
+	tableSeen  sightings            // subnet -> next hop -> when the VPC dynamic routes first contained it via that next hop
+	watched    map[string]bool      // subnets passed to CheckRouteTables; only their learned routes are reported as late
+	lateLogged map[string]lateState // "T1.5 <prefix>" or "T3.5 <subnet>" -> what has been logged about it
 }
+
+// gcpLateAfter is how long after its first sighting a route that is not yet seen everywhere is reported as late.
+const gcpLateAfter = 2 * time.Second
+
+// lateState tracks the late-route log lines already written for one prefix and metric (T1.5 or T3.5).
+type lateState int
+
+const (
+	lateNone     lateState = iota
+	latePending            // the missing sessions or nodes were logged
+	lateComplete           // the late ones were logged once the route was seen everywhere
+)
 
 // NewGCPCloudRouterProvider creates a new GCP Cloud Router provider and discovers its router appliance BGP peers.
 // apiQPS caps the Compute API requests per second the provider sends.
@@ -104,7 +122,8 @@ func newGCPCloudRouterProvider(projectID, region, routerName string, apiQPS floa
 		routerName:     routerName,
 		ribSeen:        sightings{},
 		tableSeen:      sightings{},
-		routerBestSeen: map[string]time.Time{},
+		watched:        map[string]bool{},
+		lateLogged:     map[string]lateState{},
 		sessionNextHop: map[string]string{},
 		upSessions:     map[string]bool{},
 	}
@@ -261,10 +280,14 @@ func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, er
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	up = p.upPeers()
+	now := time.Now().UTC()
 	routes := make([]RouteInfo, 0, len(current))
 	for prefix := range current {
 		first, all := p.ribSeen.spanOf(prefix, up)
 		routes = append(routes, RouteInfo{Prefix: prefix, FirstSeen: first, AllSeen: all})
+		if p.watched[prefix] {
+			p.logLate("T1.5", "BGP sessions", prefix, p.ribSeen[prefix], up, first, all, now)
+		}
 	}
 	return routes, nil
 }
@@ -399,37 +422,55 @@ func (p *GCPCloudRouterProvider) CheckRouteTables(ctx context.Context, subnets [
 			p.tableSeen.record(route.GetDestRange(), nextHop, at)
 		}
 	}
-	for _, route := range status.GetBestRoutesForRouter() {
-		dest := route.GetDestRange()
-		if wanted[dest] && slices.Contains(p.peerNextHops, route.GetNextHopIp()) && p.routerBestSeen[dest].IsZero() {
-			p.routerBestSeen[dest] = at
-		}
-	}
 
 	found := make(map[string]RouteTableStatus, len(subnets))
 	upNextHops := p.upNextHops()
 	for _, subnet := range subnets {
 		first, all := p.tableSeen.spanOf(subnet, upNextHops)
 		found[subnet] = RouteTableStatus{FirstSeen: first, AllSeen: all}
-		logRouterBestVsProgrammed(subnet, p.routerBestSeen[subnet], first, at)
+		p.watched[subnet] = true
+		p.logLate("T3.5", "router appliances", subnet, p.tableSeen[subnet], upNextHops, first, all, at)
 	}
 	return found, nil
 }
 
-// logRouterBestVsProgrammed logs, in the poll where it happens, a subnet's first appearance in bestRoutesForRouter
-// (selected by the Cloud Router, maybe not programmed yet) and in bestRoutes (programmed into the VPC, T3), to
-// find out whether the two ever differ, i.e. whether bestRoutesForRouter could serve as T2.
-func logRouterBestVsProgrammed(subnet string, selected, programmed, now time.Time) {
-	clock := now.Format("15:04:05.000")
+// logLate logs, at debug level, the members (BGP sessions or router appliance IPs) holding up what (T1.5 or T3.5) of
+// prefix: once, gcpLateAfter after its first sighting, the members still missing it, and once it is seen by every
+// member, those that first saw it more than gcpLateAfter after the first one, latest first. seen maps members to
+// their first sighting. Callers hold p.mu.
+func (p *GCPCloudRouterProvider) logLate(what, kind, prefix string, seen map[string]time.Time, members []string, first, all, now time.Time) {
+	if first.IsZero() {
+		return
+	}
+	key := what + " " + prefix
+	state := p.lateLogged[key]
 	switch {
-	case programmed.Equal(now) && selected.IsZero():
-		log.Infof("T2 test: %s programmed (bestRoutes) at %s, not in bestRoutesForRouter yet", subnet, clock)
-	case programmed.Equal(now):
-		log.Infof("T2 test: %s programmed (bestRoutes) at %s, %v after it appeared in bestRoutesForRouter", subnet, clock, now.Sub(selected))
-	case selected.Equal(now) && programmed.IsZero():
-		log.Infof("T2 test: %s in bestRoutesForRouter at %s, not programmed (bestRoutes) yet", subnet, clock)
-	case selected.Equal(now):
-		log.Infof("T2 test: %s in bestRoutesForRouter at %s, %v after it was programmed (bestRoutes)", subnet, clock, now.Sub(programmed))
+	case all.IsZero() && state == lateNone && now.Sub(first) >= gcpLateAfter:
+		var missing []string
+		for _, member := range members {
+			if _, ok := seen[member]; !ok {
+				missing = append(missing, member)
+			}
+		}
+		log.Debugf("%s pending: %s first seen %v ago, still missing from %d of %d %s: %s",
+			what, prefix, now.Sub(first).Round(time.Millisecond), len(missing), len(members), kind, strings.Join(missing, ", "))
+		p.lateLogged[key] = latePending
+	case !all.IsZero() && state != lateComplete:
+		var late []string
+		for _, member := range members {
+			if seen[member].Sub(first) > gcpLateAfter {
+				late = append(late, member)
+			}
+		}
+		if len(late) > 0 {
+			slices.SortFunc(late, func(a, b string) int { return seen[b].Compare(seen[a]) })
+			for i, member := range late {
+				late[i] = fmt.Sprintf("%s (+%v)", member, seen[member].Sub(first).Round(time.Millisecond))
+			}
+			log.Debugf("%s: %s seen by all %d %s; %d came more than %v after the first: %s",
+				what, prefix, len(members), kind, len(late), gcpLateAfter, strings.Join(late, ", "))
+		}
+		p.lateLogged[key] = lateComplete
 	}
 }
 
@@ -442,5 +483,6 @@ func (p *GCPCloudRouterProvider) Reset() {
 	defer p.mu.Unlock()
 	p.ribSeen = sightings{}
 	p.tableSeen = sightings{}
-	p.routerBestSeen = map[string]time.Time{}
+	p.watched = map[string]bool{}
+	p.lateLogged = map[string]lateState{}
 }

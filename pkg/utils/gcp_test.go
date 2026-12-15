@@ -21,9 +21,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"google.golang.org/api/option"
 )
 
@@ -34,7 +38,6 @@ type fakeCloudRouter struct {
 	mu         sync.Mutex
 	learned    map[string][]string // BGP session -> learned prefixes
 	bestRoutes []map[string]string // destRange, nextHopIp
-	routerBest []map[string]string // bestRoutesForRouter: destRange, nextHopIp
 	listCalls  map[string]int      // BGP session -> listBgpRoutes calls
 	down       map[string]bool     // BGP sessions reported DOWN
 	removed    map[string]bool     // BGP sessions deleted from the Cloud Router: absent from the status, not listable
@@ -90,7 +93,7 @@ func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			peerStatus = append(peerStatus, map[string]any{"name": peer, "status": status, "numLearnedRoutes": len(f.learned[peer])})
 		}
 		body = map[string]any{"result": map[string]any{
-			"bestRoutes": f.bestRoutes, "bestRoutesForRouter": f.routerBest, "bgpPeerStatus": peerStatus,
+			"bestRoutes": f.bestRoutes, "bgpPeerStatus": peerStatus,
 		}}
 	case gcpRouterPath + "/listBgpRoutes":
 		q := r.URL.Query()
@@ -357,41 +360,53 @@ func TestGCPCheckRouteTables(t *testing.T) {
 	}
 }
 
-func TestGCPRouterBestRoutes(t *testing.T) {
-	fake := &fakeCloudRouter{routerBest: []map[string]string{
-		// Selected by the Cloud Router before it is programmed into the VPC
-		{"destRange": "172.16.0.0/16", "nextHopIp": "10.0.0.2"},
-		// Another region's Cloud Router peer: ignored
-		{"destRange": "172.17.0.0/16", "nextHopIp": "10.9.0.2"},
-	}}
-	p := newTestGCPProvider(t, fake)
-	subnets := []string{"172.16.0.0/16", "172.17.0.0/16"}
-	found, err := p.CheckRouteTables(context.Background(), subnets)
-	if err != nil {
-		t.Fatalf("CheckRouteTables: %v", err)
-	}
-	selected := p.routerBestSeen["172.16.0.0/16"]
-	if selected.IsZero() || !found["172.16.0.0/16"].FirstSeen.IsZero() {
-		t.Errorf("172.16.0.0/16 selected but not programmed: selected %v, got %+v", selected, found["172.16.0.0/16"])
-	}
-	if _, ok := p.routerBestSeen["172.17.0.0/16"]; ok {
-		t.Errorf("route via another region's next hop recorded")
+func TestGCPLogLate(t *testing.T) {
+	p := &GCPCloudRouterProvider{lateLogged: map[string]lateState{}}
+	hook := test.NewLocal(log.StandardLogger())
+	defer hook.Reset()
+	prev := log.GetLevel()
+	log.SetLevel(log.DebugLevel)
+	defer log.SetLevel(prev)
+
+	members := []string{"s-a", "s-b", "s-c"}
+	first := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	seen := map[string]time.Time{"s-a": first, "s-b": first.Add(500 * time.Millisecond)}
+	messages := func() []string {
+		var out []string
+		for _, e := range hook.AllEntries() {
+			out = append(out, e.Message)
+		}
+		hook.Reset()
+		return out
 	}
 
-	// Programmed in the next poll: the bestRoutesForRouter sighting is kept and comes first
-	fake.mu.Lock()
-	fake.bestRoutes = []map[string]string{{"destRange": "172.16.0.0/16", "nextHopIp": "10.0.0.2"}}
-	fake.mu.Unlock()
-	found, err = p.CheckRouteTables(context.Background(), subnets)
-	if err != nil {
-		t.Fatalf("CheckRouteTables: %v", err)
-	}
-	if !p.routerBestSeen["172.16.0.0/16"].Equal(selected) || !found["172.16.0.0/16"].FirstSeen.After(selected) {
-		t.Errorf("172.16.0.0/16 programmed after it was selected: selected %v, got %+v", p.routerBestSeen["172.16.0.0/16"], found["172.16.0.0/16"])
+	// Not late yet: nothing logged
+	p.logLate("T1.5", "BGP sessions", "40.0.0.0/16", seen, members, first, time.Time{}, first.Add(time.Second))
+	if m := messages(); len(m) != 0 {
+		t.Errorf("logged before gcpLateAfter: %q", m)
 	}
 
-	p.Reset()
-	if len(p.routerBestSeen) != 0 {
-		t.Errorf("Reset kept bestRoutesForRouter sightings: %v", p.routerBestSeen)
+	// Late: the missing session is logged, once
+	for range 2 {
+		p.logLate("T1.5", "BGP sessions", "40.0.0.0/16", seen, members, first, time.Time{}, first.Add(3*time.Second))
+	}
+	if m := messages(); len(m) != 1 || !strings.Contains(m[0], "missing from 1 of 3 BGP sessions: s-c") {
+		t.Errorf("pending log: %q", m)
+	}
+
+	// Complete: only the session that came more than gcpLateAfter after the first is listed, once
+	seen["s-c"] = first.Add(5 * time.Second)
+	for range 2 {
+		p.logLate("T1.5", "BGP sessions", "40.0.0.0/16", seen, members, first, seen["s-c"], first.Add(5*time.Second))
+	}
+	if m := messages(); len(m) != 1 || !strings.Contains(m[0], "1 came more than 2s after the first: s-c (+5s)") {
+		t.Errorf("complete log: %q", m)
+	}
+
+	// Seen everywhere within gcpLateAfter: nothing logged
+	quick := map[string]time.Time{"s-a": first, "s-b": first, "s-c": first.Add(time.Second)}
+	p.logLate("T3.5", "router appliances", "40.1.0.0/16", quick, members, first, first.Add(time.Second), first.Add(time.Second))
+	if m := messages(); len(m) != 0 {
+		t.Errorf("logged a route that was not late: %q", m)
 	}
 }
