@@ -39,8 +39,8 @@ import (
 // usually with two BGP sessions per node (one per Cloud Router interface), both with the node IP as peer IP.
 //
 //   - T1/T1.5: the routes the Cloud Router learned from each BGP session (routers.listBgpRoutes), stamped
-//     per session as on Azure. Sessions are re-listed only when their learned route count
-//     (routers.getRouterStatus bgpPeerStatus) changes, plus a periodic full re-list.
+//     per session as on Azure. Every session is listed in every round, so T1/T1.5 resolution is about
+//     (sessions + 1) / --gcp-api-qps.
 //   - T2: GCP exposes no Cloud Router FIB state, so ReportsFIB is false and T2 is recorded with T3.
 //   - T3/T3.5: the dynamic routes the Cloud Router programmed into its VPC (routers.getRouterStatus
 //     bestRoutes), per next hop: T3 when the route is programmed via the first node, T3.5 via every node.
@@ -67,22 +67,13 @@ type GCPCloudRouterProvider struct {
 	peerNextHops   []string          // distinct router appliance IPs, the next hops of the dynamic routes they advertise
 	sessionNextHop map[string]string // BGP session -> its router appliance IP
 
-	fullRelistEvery time.Duration // every session is re-listed at least this often, whether or not its count changed
-
 	mu             sync.Mutex
-	upSessions     map[string]bool            // sessions UP in the latest getRouterStatus; T1.5/T3.5 count only these
-	noneUp         bool                       // the latest getRouterStatus reported no session UP, so upSessions holds all
-	ribSeen        sightings                  // prefix -> BGP session -> when its learned routes first contained the prefix
-	tableSeen      sightings                  // subnet -> next hop -> when the VPC dynamic routes first contained it via that next hop
-	routerBestSeen map[string]time.Time       // subnet -> when bestRoutesForRouter first contained it; only logged against T3
-	learned        map[string]map[string]bool // BGP session -> prefixes at its last listing
-	learnedCount   map[string]uint32          // BGP session -> its numLearnedRoutes when it was last listed
-	lastFullList   time.Time                  // start of the last round that listed every session
+	upSessions     map[string]bool      // sessions UP in the latest getRouterStatus; T1.5/T3.5 count only these
+	noneUp         bool                 // the latest getRouterStatus reported no session UP, so upSessions holds all
+	ribSeen        sightings            // prefix -> BGP session -> when its learned routes first contained the prefix
+	tableSeen      sightings            // subnet -> next hop -> when the VPC dynamic routes first contained it via that next hop
+	routerBestSeen map[string]time.Time // subnet -> when bestRoutesForRouter first contained it; only logged against T3
 }
-
-// gcpFullRelistInterval bounds how late T1/T1.5 can be when a session's learned route count misses a change
-// (an addition and a withdrawal in the same poll).
-const gcpFullRelistInterval = 10 * time.Second
 
 // NewGCPCloudRouterProvider creates a new GCP Cloud Router provider and discovers its router appliance BGP peers.
 // apiQPS caps the Compute API requests per second the provider sends.
@@ -106,19 +97,16 @@ func newGCPCloudRouterProvider(projectID, region, routerName string, apiQPS floa
 	}
 
 	p := &GCPCloudRouterProvider{
-		client:          client,
-		limiter:         rate.NewLimiter(rate.Limit(apiQPS), 1),
-		projectID:       projectID,
-		region:          region,
-		routerName:      routerName,
-		fullRelistEvery: gcpFullRelistInterval,
-		ribSeen:         sightings{},
-		tableSeen:       sightings{},
-		routerBestSeen:  map[string]time.Time{},
-		learned:         map[string]map[string]bool{},
-		learnedCount:    map[string]uint32{},
-		sessionNextHop:  map[string]string{},
-		upSessions:      map[string]bool{},
+		client:         client,
+		limiter:        rate.NewLimiter(rate.Limit(apiQPS), 1),
+		projectID:      projectID,
+		region:         region,
+		routerName:     routerName,
+		ribSeen:        sightings{},
+		tableSeen:      sightings{},
+		routerBestSeen: map[string]time.Time{},
+		sessionNextHop: map[string]string{},
+		upSessions:     map[string]bool{},
 	}
 	if err := p.discoverPeers(ctx); err != nil {
 		client.Close()
@@ -131,9 +119,11 @@ func newGCPCloudRouterProvider(projectID, region, routerName string, apiQPS floa
 	log.Infof("Using %d BGP sessions to %d router appliances of Cloud Router %s in VPC %s: %s",
 		len(p.peers), len(p.peerNextHops), routerName, p.network, strings.Join(p.peerNextHops, ", "))
 	p.logRoutingMode(ctx, opts...)
-	if rounds := apiQPS / float64(len(p.peers)+1); rounds < 1 {
-		log.Warnf("--gcp-api-qps %v allows %.2f learned route polls per second when all %d BGP sessions change at once (e.g. during a CUDN creation burst); T1/T1.5 resolution is then ~%v",
-			apiQPS, rounds, len(p.peers), time.Duration(float64(time.Second)/rounds).Round(time.Millisecond))
+	// A T1 round is one getRouterStatus plus one listBgpRoutes per session; T3 polls (up to 4 requests/s while
+	// routes are pending) share the same budget, so the real resolution is somewhat coarser
+	if perRound := float64(len(p.peers) + 1); apiQPS < perRound {
+		log.Warnf("--gcp-api-qps %v: each T1/T1.5 round takes %.0f requests (%d BGP sessions + 1), so T1/T1.5 resolution is ~%v or coarser; --gcp-api-qps %.0f gives ~1s if the project's Compute API read quota allows it",
+			apiQPS, perRound, len(p.peers), time.Duration(perRound/apiQPS*float64(time.Second)).Round(100*time.Millisecond), perRound+4)
 	}
 	return p, nil
 }
@@ -211,40 +201,28 @@ func (p *GCPCloudRouterProvider) routerPath() string {
 }
 
 // GetRoutes returns the routes the Cloud Router currently learns from its BGP sessions (T1/T1.5).
-// One getRouterStatus call reads each session's learned route count; only sessions whose count changed since their
-// last listing are listed again (in parallel), and every session at least every fullRelistEvery, since an addition
-// and a withdrawal in the same poll leave the count unchanged. Each session is stamped when its own listing returns
-// a prefix: FirstSeen is the earliest session sighting, AllSeen the latest first sighting once every session has
-// learned the prefix. Sessions not listed in a round contribute the prefixes of their last listing.
+// A getRouterStatus call first refreshes which sessions are up, so a removed session is not listed. Every session
+// that is up is then listed, in parallel, and stamped when its own listing returns a prefix: FirstSeen is the
+// earliest session sighting, AllSeen the latest first sighting once every session that is up has learned the prefix.
+// Every session is listed in every round: numLearnedRoutes lags the listings, so it cannot tell which changed.
 // If any query fails the round is reported as an error, since it is not a complete snapshot;
 // sightings from the sessions that answered are kept, so no first sighting is lost.
 func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, error) {
-	roundStart := time.Now()
-	counts, err := p.learnedRouteCounts(ctx)
-	if err != nil {
+	if _, _, err := p.routerStatus(ctx, "BGP session status (T1/T1.5)"); err != nil {
 		return nil, err
 	}
-
 	p.mu.Lock()
-	full := roundStart.Sub(p.lastFullList) >= p.fullRelistEvery
 	up := p.upPeers()
-	var toList []string
-	for _, peer := range up {
-		count, reported := counts[peer]
-		listedCount, listed := p.learnedCount[peer]
-		if full || !reported || !listed || count != listedCount {
-			toList = append(toList, peer)
-		}
-	}
 	p.mu.Unlock()
 
 	var (
 		mu        sync.Mutex
 		wg        sync.WaitGroup
+		current   = map[string]bool{}
 		durations []time.Duration
 		errs      []error
 	)
-	for _, peer := range toList {
+	for _, peer := range up {
 		wg.Go(func() {
 			if err := p.limiter.Wait(ctx); err != nil {
 				mu.Lock()
@@ -261,24 +239,14 @@ func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, er
 				mu.Unlock()
 				return
 			}
+			for prefix := range prefixes {
+				current[prefix] = true
+			}
 			durations = append(durations, at.Sub(start))
 			mu.Unlock()
 
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			if !p.upSessions[peer] {
-				return // went down meanwhile: do not bring its listing back
-			}
-			count, reported := counts[peer]
-			if listedCount, listed := p.learnedCount[peer]; listed && reported && count == listedCount {
-				logMissedChange(peer, p.learned[peer], prefixes)
-			}
-			p.learned[peer] = prefixes
-			if reported {
-				p.learnedCount[peer] = count
-			} else {
-				delete(p.learnedCount, peer)
-			}
 			for prefix := range prefixes {
 				p.ribSeen.record(prefix, peer, at)
 			}
@@ -286,23 +254,12 @@ func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, er
 	}
 	wg.Wait()
 	logQueryDurations("Learned routes (T1/T1.5)", durations)
-	log.Debugf("Learned routes: listed %d of %d BGP sessions up (full re-list: %v)", len(toList), len(up), full)
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if full {
-		p.lastFullList = roundStart
-	}
-	// Sessions that are down have no listing (updateSessions drops it), so only up sessions contribute
-	current := map[string]bool{}
-	for _, prefixes := range p.learned {
-		for prefix := range prefixes {
-			current[prefix] = true
-		}
-	}
 	up = p.upPeers()
 	routes := make([]RouteInfo, 0, len(current))
 	for prefix := range current {
@@ -310,19 +267,6 @@ func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, er
 		routes = append(routes, RouteInfo{Prefix: prefix, FirstSeen: first, AllSeen: all})
 	}
 	return routes, nil
-}
-
-// learnedRouteCounts returns each BGP session's numLearnedRoutes from one getRouterStatus call.
-func (p *GCPCloudRouterProvider) learnedRouteCounts(ctx context.Context) (map[string]uint32, error) {
-	status, _, err := p.routerStatus(ctx, "Learned route counts (T1/T1.5 change detection)")
-	if err != nil {
-		return nil, err
-	}
-	counts := map[string]uint32{}
-	for _, peer := range status.GetBgpPeerStatus() {
-		counts[peer.GetName()] = peer.GetNumLearnedRoutes()
-	}
-	return counts, nil
 }
 
 // routerStatus calls getRouterStatus, updates which sessions are up, and returns the status with the time it was
@@ -345,8 +289,8 @@ func (p *GCPCloudRouterProvider) routerStatus(ctx context.Context, what string) 
 }
 
 // updateSessions makes T1.5/T3.5 count only the router appliance sessions getRouterStatus reports UP. A session that
-// is down or was removed (absent from the status) would otherwise block them forever. Its listing is dropped, so it
-// is listed again as soon as it is back up. If no session is reported UP, every configured session counts, since a
+// is down or was removed (absent from the status) would otherwise block them forever, and is not listed while it
+// is not up. If no session is reported UP, every configured session counts, since a
 // status without session states would otherwise stop T1 polling altogether.
 func (p *GCPCloudRouterProvider) updateSessions(status *computepb.RouterStatus) {
 	up := map[string]bool{}
@@ -372,8 +316,6 @@ func (p *GCPCloudRouterProvider) updateSessions(status *computepb.RouterStatus) 
 	for _, peer := range p.peers {
 		if !up[peer] {
 			down = append(down, peer)
-			delete(p.learned, peer)
-			delete(p.learnedCount, peer)
 		}
 	}
 	switch {
@@ -407,22 +349,6 @@ func (p *GCPCloudRouterProvider) upNextHops() []string {
 	}
 	slices.Sort(nextHops)
 	return nextHops
-}
-
-// logMissedChange reports prefixes a full re-list found on a session whose learned route count had not changed:
-// change detection missed them, so their T1/T1.5 are late by up to gcpFullRelistInterval.
-func logMissedChange(peer string, before, after map[string]bool) {
-	var added []string
-	for prefix := range after {
-		if !before[prefix] {
-			added = append(added, prefix)
-		}
-	}
-	if len(added) > 0 {
-		slices.Sort(added)
-		log.Infof("T1 change detection: BGP session %s learned %d prefixes without a numLearnedRoutes change (%s); their T1/T1.5 may be late by up to %v",
-			peer, len(added), strings.Join(added, ", "), gcpFullRelistInterval)
-	}
 }
 
 // learnedRoutes returns the IPv4 prefixes the Cloud Router learned from one BGP session.
@@ -517,8 +443,4 @@ func (p *GCPCloudRouterProvider) Reset() {
 	p.ribSeen = sightings{}
 	p.tableSeen = sightings{}
 	p.routerBestSeen = map[string]time.Time{}
-	// The next round lists every session again, so routes still learned are sighted afresh
-	p.learned = map[string]map[string]bool{}
-	p.learnedCount = map[string]uint32{}
-	p.lastFullList = time.Time{}
 }

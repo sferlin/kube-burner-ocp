@@ -23,7 +23,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"google.golang.org/api/option"
 )
@@ -193,74 +192,37 @@ func TestGCPGetRoutes(t *testing.T) {
 	}
 
 	p.Reset()
-	if len(p.ribSeen) != 0 || len(p.learned) != 0 || len(p.learnedCount) != 0 || !p.lastFullList.IsZero() {
-		t.Errorf("Reset kept sightings or listings: ribSeen %v, learned %v, counts %v", p.ribSeen, p.learned, p.learnedCount)
+	if len(p.ribSeen) != 0 {
+		t.Errorf("Reset kept sightings: %v", p.ribSeen)
 	}
 }
 
-func TestGCPGetRoutesChangeDetection(t *testing.T) {
+func TestGCPGetRoutesListsEverySession(t *testing.T) {
 	fake := &fakeCloudRouter{learned: map[string][]string{
 		"node-a-0": {"172.16.0.0/16"},
 		"node-a-1": {"172.16.0.0/16"},
 		"node-b-0": {"172.16.0.0/16"},
 	}}
 	p := newTestGCPProvider(t, fake)
-	p.fullRelistEvery = time.Hour
-	getRoutes := func() map[string]RouteInfo {
-		t.Helper()
-		routes, err := p.GetRoutes(context.Background())
-		if err != nil {
+	for round := 1; round <= 2; round++ {
+		if _, err := p.GetRoutes(context.Background()); err != nil {
 			t.Fatalf("GetRoutes: %v", err)
 		}
-		byPrefix := map[string]RouteInfo{}
-		for _, r := range routes {
-			byPrefix[r.Prefix] = r
-		}
-		return byPrefix
-	}
-	update := func(change func()) {
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		change()
-	}
-	wantCalls := func(want map[string]int) {
-		t.Helper()
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		if !maps.Equal(fake.listCalls, want) {
-			t.Errorf("listBgpRoutes calls = %v, want %v", fake.listCalls, want)
+		// A swap (withdrawal plus addition) leaves numLearnedRoutes unchanged; it must still be seen next round
+		if round == 1 {
+			fake.mu.Lock()
+			fake.learned["node-b-0"] = []string{"172.18.0.0/16"}
+			fake.mu.Unlock()
 		}
 	}
-
-	// First round lists every session
-	if r := getRoutes()["172.16.0.0/16"]; r.AllSeen.IsZero() {
-		t.Errorf("172.16.0.0/16 learned from every session: got %+v", r)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if want := map[string]int{"node-a-0": 2, "node-a-1": 2, "node-b-0": 2}; !maps.Equal(fake.listCalls, want) {
+		t.Errorf("listBgpRoutes calls = %v, want %v", fake.listCalls, want)
 	}
-	wantCalls(map[string]int{"node-a-0": 1, "node-a-1": 1, "node-b-0": 1})
-
-	// Only the session whose count changed is listed again; the others keep their last listing
-	update(func() { fake.learned["node-a-0"] = append(fake.learned["node-a-0"], "172.17.0.0/16") })
-	byPrefix := getRoutes()
-	if r := byPrefix["172.17.0.0/16"]; r.FirstSeen.IsZero() || !r.AllSeen.IsZero() {
-		t.Errorf("172.17.0.0/16 learned from one session: got %+v", r)
+	if _, seen := p.ribSeen["172.18.0.0/16"]["node-b-0"]; !seen {
+		t.Errorf("172.18.0.0/16 from node-b-0 not sighted after a swap that left the count unchanged")
 	}
-	if r := byPrefix["172.16.0.0/16"]; r.AllSeen.IsZero() {
-		t.Errorf("172.16.0.0/16 still learned from every session: got %+v", r)
-	}
-	wantCalls(map[string]int{"node-a-0": 2, "node-a-1": 1, "node-b-0": 1})
-
-	// A withdrawal and an addition in the same poll leave the count unchanged: missed until a full re-list
-	update(func() { fake.learned["node-b-0"] = []string{"172.18.0.0/16"} })
-	if _, ok := getRoutes()["172.18.0.0/16"]; ok {
-		t.Errorf("172.18.0.0/16 reported without a count change or full re-list")
-	}
-	wantCalls(map[string]int{"node-a-0": 2, "node-a-1": 1, "node-b-0": 1})
-
-	p.fullRelistEvery = 0
-	if r := getRoutes()["172.18.0.0/16"]; r.FirstSeen.IsZero() {
-		t.Errorf("172.18.0.0/16 after a full re-list: got %+v", r)
-	}
-	wantCalls(map[string]int{"node-a-0": 3, "node-a-1": 2, "node-b-0": 2})
 }
 
 func TestGCPSessionStatus(t *testing.T) {
@@ -277,7 +239,6 @@ func TestGCPSessionStatus(t *testing.T) {
 		},
 	}
 	p := newTestGCPProvider(t, fake)
-	p.fullRelistEvery = time.Hour
 	subnets := []string{"172.16.0.0/16", "172.17.0.0/16"}
 	poll := func() (map[string]RouteInfo, map[string]RouteTableStatus) {
 		t.Helper()
