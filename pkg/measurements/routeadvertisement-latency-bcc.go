@@ -35,6 +35,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/kubernetes"
@@ -58,7 +59,8 @@ import (
 // T5: Pod becomes network-reachable (first probe answered: ICMP echo, or UDP echo from the pod's udp-echo
 // container, see PingProtocol)
 // T6: Pod is reachable again after a BGP peer is removed (--enable-peer-removal): once every pod answered (T5), and
-// --peer-removal-delay later, the bgp-router label is removed from one node, so the BGP Cloud Connector deletes its
+// --peer-removal-delay later, a router node label (BGPCloudConfiguration spec.routerNodeSelector, or
+// --peer-removal-selector) is removed from one node, so the BGP Cloud Connector deletes its
 // peer from the Route Server or Cloud Router. Every pod is then probed again; the time from the removal until the last
 // pod answers is the blackhole window. The measurement waits for T6 before it stops. Works with AWS, Azure and GCP.
 //
@@ -164,12 +166,13 @@ type networkStatus struct {
 type raLatencyBCC struct {
 	measurements.BaseMeasurement
 
-	routeProvider     utils.BCCRouteServerProvider // created and validated by the workload
-	maxTimeout        time.Duration
-	pingInterval      time.Duration // spacing between probes of a pod that did not answer
-	pingProtocol      PingProtocol  // how pods are probed
-	enablePeerRemoval bool
-	peerRemovalDelay  time.Duration
+	routeProvider      utils.BCCRouteServerProvider // created and validated by the workload
+	maxTimeout         time.Duration
+	pingInterval       time.Duration // spacing between probes of a pod that did not answer
+	pingProtocol       PingProtocol  // how pods are probed
+	enablePeerRemoval  bool
+	peerRemovalDelay   time.Duration
+	routerNodeSelector map[string]string // labels of the BGP router nodes; the peer removal deletes one of them
 
 	routeTimes         map[string]*detectedRoute // key: subnet
 	routeMu            sync.Mutex                // guards routeTimes and its entries, written by several goroutines
@@ -197,18 +200,20 @@ func (r *raLatencyBCC) finishT6() {
 
 type raLatencyBCCMeasurementFactory struct {
 	measurements.BaseMeasurementFactory
-	routeProvider     utils.BCCRouteServerProvider
-	pingInterval      time.Duration
-	pingProtocol      PingProtocol
-	enablePeerRemoval bool
-	peerRemovalDelay  time.Duration
+	routeProvider      utils.BCCRouteServerProvider
+	pingInterval       time.Duration
+	pingProtocol       PingProtocol
+	enablePeerRemoval  bool
+	peerRemovalDelay   time.Duration
+	routerNodeSelector map[string]string
 }
 
 // NewRaLatencyBCCMeasurementFactory returns a factory whose measurements observe routeProvider and probe pods
 // with pingProtocol (empty uses PingICMP) every pingInterval (0 uses defaultPingInterval). The workload
 // creates and validates the provider before the run, so the Route Server peers are discovered only once.
-// If enablePeerRemoval is true, removes one BGP peer after baseline completes and measures convergence (T6).
-func NewRaLatencyBCCMeasurementFactory(routeProvider utils.BCCRouteServerProvider, pingInterval time.Duration, pingProtocol PingProtocol, enablePeerRemoval bool, peerRemovalDelay time.Duration) measurements.NewMeasurementFactory {
+// If enablePeerRemoval is true, removes one BGP peer after baseline completes and measures convergence (T6): it
+// deletes a label of routerNodeSelector (see ResolveRouterNodeSelector) from one node that matches it.
+func NewRaLatencyBCCMeasurementFactory(routeProvider utils.BCCRouteServerProvider, pingInterval time.Duration, pingProtocol PingProtocol, enablePeerRemoval bool, peerRemovalDelay time.Duration, routerNodeSelector map[string]string) measurements.NewMeasurementFactory {
 	if pingInterval <= 0 {
 		pingInterval = defaultPingInterval
 	}
@@ -223,18 +228,20 @@ func NewRaLatencyBCCMeasurementFactory(routeProvider utils.BCCRouteServerProvide
 			pingProtocol:           pingProtocol,
 			enablePeerRemoval:      enablePeerRemoval,
 			peerRemovalDelay:       peerRemovalDelay,
+			routerNodeSelector:     routerNodeSelector,
 		}, nil
 	}
 }
 
 func (f raLatencyBCCMeasurementFactory) NewMeasurement(jobConfig *config.Job, clientSet kubernetes.Interface, restConfig *rest.Config, embedCfg *fileutils.EmbedConfiguration) measurements.Measurement {
 	return &raLatencyBCC{
-		BaseMeasurement:   f.NewBaseLatency(jobConfig, clientSet, restConfig, raLatencyBCCMeasurement, raLatencyBCCQuantilesMeasurement, embedCfg),
-		routeProvider:     f.routeProvider,
-		pingInterval:      f.pingInterval,
-		pingProtocol:      f.pingProtocol,
-		enablePeerRemoval: f.enablePeerRemoval,
-		peerRemovalDelay:  f.peerRemovalDelay,
+		BaseMeasurement:    f.NewBaseLatency(jobConfig, clientSet, restConfig, raLatencyBCCMeasurement, raLatencyBCCQuantilesMeasurement, embedCfg),
+		routeProvider:      f.routeProvider,
+		pingInterval:       f.pingInterval,
+		pingProtocol:       f.pingProtocol,
+		enablePeerRemoval:  f.enablePeerRemoval,
+		peerRemovalDelay:   f.peerRemovalDelay,
+		routerNodeSelector: f.routerNodeSelector,
 	}
 }
 
@@ -786,42 +793,46 @@ func (r *raLatencyBCC) startT6Probing() {
 	}
 }
 
-// triggerPeerRemoval removes the bgp-router label from one BGP peer node, so the BGP Cloud Connector deletes its
-// peer from the cloud Route Server or Cloud Router. It reports whether the label was removed.
+// triggerPeerRemoval removes one router node label (see removalLabel) from one node that matches
+// routerNodeSelector, so the BGP Cloud Connector deletes its peer from the cloud Route Server or Cloud Router.
+// It reports whether the label was removed.
 func (r *raLatencyBCC) triggerPeerRemoval() bool {
+	key, value := removalLabel(r.routerNodeSelector)
+	if key == "" {
+		log.Warnf("Cannot trigger peer removal: no BGP router node selector")
+		return false
+	}
+	selector := labels.SelectorFromSet(r.routerNodeSelector).String()
+
 	connector, err := k8sconnector.NewK8SConnector(r.RestConfig)
 	if err != nil {
 		log.Warnf("Cannot trigger peer removal: failed to create K8S connector: %v", err)
 		return false
 	}
-
 	nodeClient := connector.ClientSet().CoreV1().Nodes()
-	nodes, err := nodeClient.List(context.Background(), metav1.ListOptions{
-		LabelSelector: "bgp-router=true",
-		Limit:         1,
-	})
+	nodes, err := nodeClient.List(context.Background(), metav1.ListOptions{LabelSelector: selector, Limit: 1})
 	if err != nil {
-		log.Warnf("Cannot trigger peer removal: failed to list BGP peer nodes: %v", err)
+		log.Warnf("Cannot trigger peer removal: failed to list BGP router nodes: %v", err)
 		return false
 	}
 	if len(nodes.Items) == 0 {
-		log.Warnf("Cannot trigger peer removal: no nodes with bgp-router=true label found")
+		log.Warnf("Cannot trigger peer removal: no node matches %s", selector)
 		return false
 	}
 
 	nodeToRemove := &nodes.Items[0]
 	nodeName := nodeToRemove.Name
-	log.Infof("T6_start: Removing bgp-router label from BGP peer node %s", nodeName)
+	log.Infof("T6_start: Removing label %s from BGP router node %s", key, nodeName)
 	r.t6Mu.Lock()
 	r.t6_peer_removed = time.Now().UTC()
 	r.t6Mu.Unlock()
 
-	delete(nodeToRemove.Labels, "bgp-router")
+	delete(nodeToRemove.Labels, key)
 	if _, err := nodeClient.Update(context.Background(), nodeToRemove, metav1.UpdateOptions{}); err != nil {
-		log.Warnf("Failed to remove bgp-router label from node %s: %v", nodeName, err)
+		log.Warnf("Failed to remove label %s from node %s: %v", key, nodeName, err)
 		return false
 	}
-	log.Infof("Removed bgp-router label from BGP peer node %s; restore it with: oc label node %s bgp-router=true", nodeName, nodeName)
+	log.Infof("Removed label %s from BGP router node %s; restore it with: oc label node %s %s=%s", key, nodeName, nodeName, key, value)
 	return true
 }
 
