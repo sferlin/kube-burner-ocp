@@ -37,7 +37,13 @@ type fakeCloudRouter struct {
 	bestRoutes []map[string]string // destRange, nextHopIp
 	routerBest []map[string]string // bestRoutesForRouter: destRange, nextHopIp
 	listCalls  map[string]int      // BGP session -> listBgpRoutes calls
+	down       map[string]bool     // BGP sessions reported DOWN
+	removed    map[string]bool     // BGP sessions deleted from the Cloud Router: absent from the status, not listable
+	noStatus   bool                // report no session states at all
 }
+
+// routerApplianceSessions are the enabled router appliance sessions of the fake Cloud Router.
+var routerApplianceSessions = []string{"node-a-0", "node-a-1", "node-b-0"}
 
 func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
@@ -59,8 +65,15 @@ func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case gcpRouterPath + "/getRouterStatus":
 		var peerStatus []map[string]any
-		for peer, prefixes := range f.learned {
-			peerStatus = append(peerStatus, map[string]any{"name": peer, "numLearnedRoutes": len(prefixes)})
+		for _, peer := range routerApplianceSessions {
+			if f.removed[peer] || f.noStatus {
+				continue
+			}
+			status := "UP"
+			if f.down[peer] {
+				status = "DOWN"
+			}
+			peerStatus = append(peerStatus, map[string]any{"name": peer, "status": status, "numLearnedRoutes": len(f.learned[peer])})
 		}
 		body = map[string]any{"result": map[string]any{
 			"bestRoutes": f.bestRoutes, "bestRoutesForRouter": f.routerBest, "bgpPeerStatus": peerStatus,
@@ -69,6 +82,10 @@ func (f *fakeCloudRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if q.Get("routeType") != "LEARNED" || q.Get("addressFamily") != "IPV4" {
 			http.Error(w, "unexpected query "+r.URL.RawQuery, http.StatusBadRequest)
+			return
+		}
+		if f.removed[q.Get("peer")] {
+			http.NotFound(w, r)
 			return
 		}
 		if f.listCalls == nil {
@@ -217,6 +234,97 @@ func TestGCPGetRoutesChangeDetection(t *testing.T) {
 		t.Errorf("172.18.0.0/16 after a full re-list: got %+v", r)
 	}
 	wantCalls(map[string]int{"node-a-0": 3, "node-a-1": 2, "node-b-0": 2})
+}
+
+func TestGCPSessionStatus(t *testing.T) {
+	fake := &fakeCloudRouter{
+		learned: map[string][]string{
+			"node-a-0": {"172.16.0.0/16", "172.17.0.0/16"},
+			"node-a-1": {"172.16.0.0/16", "172.17.0.0/16"},
+			"node-b-0": {"172.16.0.0/16"},
+		},
+		bestRoutes: []map[string]string{
+			{"destRange": "172.16.0.0/16", "nextHopIp": "10.0.0.2"},
+			{"destRange": "172.16.0.0/16", "nextHopIp": "10.0.0.3"},
+			{"destRange": "172.17.0.0/16", "nextHopIp": "10.0.0.2"},
+		},
+	}
+	p := newTestGCPProvider(t, fake)
+	p.fullRelistEvery = time.Hour
+	subnets := []string{"172.16.0.0/16", "172.17.0.0/16"}
+	poll := func() (map[string]RouteInfo, map[string]RouteTableStatus) {
+		t.Helper()
+		routes, err := p.GetRoutes(context.Background())
+		if err != nil {
+			t.Fatalf("GetRoutes: %v", err)
+		}
+		byPrefix := map[string]RouteInfo{}
+		for _, r := range routes {
+			byPrefix[r.Prefix] = r
+		}
+		found, err := p.CheckRouteTables(context.Background(), subnets)
+		if err != nil {
+			t.Fatalf("CheckRouteTables: %v", err)
+		}
+		return byPrefix, found
+	}
+	update := func(change func()) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		change()
+	}
+	listCalls := func(peer string) int {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.listCalls[peer]
+	}
+
+	// All sessions up: 172.17.0.0/16 still lacks node-b-0's session and next hop
+	routes, tables := poll()
+	if routes["172.16.0.0/16"].AllSeen.IsZero() || !routes["172.17.0.0/16"].AllSeen.IsZero() {
+		t.Errorf("T1.5 with every session up: got %+v", routes)
+	}
+	if !tables["172.17.0.0/16"].AllSeen.IsZero() {
+		t.Errorf("T3.5 of 172.17.0.0/16 via one of two nodes: got %+v", tables["172.17.0.0/16"])
+	}
+
+	// node-b-0 removed, as by a BGP peer removal: T1.5/T3.5 complete over the remaining sessions, and the removed
+	// session is no longer listed (its listing would fail)
+	update(func() { fake.removed = map[string]bool{"node-b-0": true} })
+	routes, tables = poll()
+	if routes["172.17.0.0/16"].AllSeen.IsZero() || tables["172.17.0.0/16"].AllSeen.IsZero() {
+		t.Errorf("T1.5/T3.5 after node-b-0 was removed: routes %+v, tables %+v", routes["172.17.0.0/16"], tables["172.17.0.0/16"])
+	}
+	if n := listCalls("node-b-0"); n != 1 {
+		t.Errorf("node-b-0 listed %d times, want 1 (only before its removal)", n)
+	}
+
+	// Reported DOWN rather than removed: also not counted
+	update(func() { fake.removed = nil; fake.down = map[string]bool{"node-b-0": true} })
+	poll()
+	if p.upSessions["node-b-0"] {
+		t.Errorf("node-b-0 reported DOWN but counted as up")
+	}
+
+	// Back up and learning 172.17.0.0/16: listed again right away and counted again
+	update(func() {
+		fake.down = nil
+		fake.learned["node-b-0"] = []string{"172.16.0.0/16", "172.17.0.0/16"}
+	})
+	routes, _ = poll()
+	if n := listCalls("node-b-0"); n != 2 {
+		t.Errorf("node-b-0 listed %d times, want 2 (again once back up)", n)
+	}
+	if !p.upSessions["node-b-0"] || routes["172.17.0.0/16"].AllSeen.IsZero() {
+		t.Errorf("node-b-0 back up: upSessions %v, 172.17.0.0/16 %+v", p.upSessions, routes["172.17.0.0/16"])
+	}
+
+	// A status without session states: every configured session counts
+	update(func() { fake.noStatus = true })
+	poll()
+	if len(p.upSessions) != len(routerApplianceSessions) {
+		t.Errorf("no session states reported: upSessions %v, want all sessions", p.upSessions)
+	}
 }
 
 func TestGCPCheckRouteTables(t *testing.T) {

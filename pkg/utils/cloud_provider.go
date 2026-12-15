@@ -88,6 +88,22 @@ func (s sightings) span(prefix string, total int) (first, all time.Time) {
 	return first, all
 }
 
+// spanOf is span for a set of peers that can change: all is the latest first sighting once each of peers has reported
+// prefix, ignoring sightings from other peers. first is still the earliest sighting from any peer.
+func (s sightings) spanOf(prefix string, peers []string) (first, all time.Time) {
+	first, _ = s.span(prefix, 0)
+	for _, peer := range peers {
+		at, seen := s[prefix][peer]
+		if !seen {
+			return first, time.Time{}
+		}
+		if at.After(all) {
+			all = at
+		}
+	}
+	return first, all
+}
+
 // ValidateConnectivity tests a Route Server provider's connectivity.
 // cloud is the provider name (aws, azure, gcp) for logging purposes.
 func ValidateConnectivity(cloud string, provider BCCRouteServerProvider) error {
