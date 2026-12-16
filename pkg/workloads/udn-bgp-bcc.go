@@ -80,7 +80,7 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 		gcpCloudRouter string
 		gcpAPIQPS      float64
 
-		// Peer removal for convergence testing (T6); the BGP Cloud Connector deletes the node's peer on AWS, Azure and GCP
+		// Peer removal for convergence testing (T6) on AWS, Azure and GCP: the node stops peering with the cloud router
 		enablePeerRemoval   bool
 		peerRemovalDelayS   int
 		peerRemovalSelector string            // overrides the BGPCloudConfiguration's routerNodeSelector
@@ -180,7 +180,7 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 	cmd.Flags().IntVar(&pingIntervalMs, "ping-interval", 100, "Optional: milliseconds between probes of a pod that has not answered yet (T5). Probes run on a fixed schedule and a probe with no reply takes up to 1s, so spacing is never below ~1s")
 	cmd.Flags().StringSliceVar(&metricsProfiles, "metrics-profile", []string{"metrics.yml"}, "Comma separated list of metrics profiles to use")
 	cmd.Flags().StringVar(&cloudProvider, "cloud-provider", "aws", "Cloud provider: aws, azure, or gcp")
-	cmd.Flags().BoolVar(&enablePeerRemoval, "enable-peer-removal", false, "After every pod answered (T5), remove the router node label from one node, so its BGP peer is deleted from the Route Server or Cloud Router, and measure until every pod answers again (T6). The label is not restored")
+	cmd.Flags().BoolVar(&enablePeerRemoval, "enable-peer-removal", false, "After every pod answered (T5), remove the router node label from one node, so it stops peering with the AWS or Azure Route Server or GCP Cloud Router, and measure until every pod answers again (T6). The label is not restored")
 	cmd.Flags().StringVar(&peerRemovalSelector, "peer-removal-selector", "", "Labels of the BGP router nodes for --enable-peer-removal, as key=value[,key=value]. Default: spec.routerNodeSelector of the BGPCloudConfiguration named cluster, or bgp-router=true if it cannot be read")
 	cmd.Flags().IntVar(&peerRemovalDelayS, "peer-removal-delay", 30, "Seconds to wait after baseline T5 before removing a BGP peer (only used with --enable-peer-removal)")
 

@@ -60,9 +60,10 @@ import (
 // container, see PingProtocol)
 // T6: Pod is reachable again after a BGP peer is removed (--enable-peer-removal): once every pod answered (T5), and
 // --peer-removal-delay later, a router node label (BGPCloudConfiguration spec.routerNodeSelector, or
-// --peer-removal-selector) is removed from one node, so the BGP Cloud Connector deletes its
-// peer from the Route Server or Cloud Router. Every pod is then probed again; the time from the removal until the last
-// pod answers is the blackhole window. The measurement waits for T6 before it stops. Works with AWS, Azure and GCP.
+// --peer-removal-selector) is removed from one node, so that node stops peering with the AWS or Azure Route Server or
+// GCP Cloud Router. Every pod is then probed again. Unlike T0-T5, a pod's T6 is reported relative to the
+// removal (T6_start), not to its BGPRouting's creation; the time until the last pod answers is the blackhole window.
+// The measurement waits for T6 before it stops. Works with AWS, Azure and GCP.
 //
 // Measurements are keyed by BGPRouting name and hold, per timestamp, the latency of each of its subnets.
 // kube-burner aggregates them across BGPRoutings into one quantile per timestamp.
@@ -794,7 +795,7 @@ func (r *raLatencyBCC) startT6Probing() {
 }
 
 // triggerPeerRemoval removes one router node label (see removalLabel) from one node that matches
-// routerNodeSelector, so the BGP Cloud Connector deletes its peer from the cloud Route Server or Cloud Router.
+// routerNodeSelector, so the node stops peering with the AWS or Azure Route Server or GCP Cloud Router.
 // It reports whether the label was removed.
 func (r *raLatencyBCC) triggerPeerRemoval() bool {
 	key, value := removalLabel(r.routerNodeSelector)
@@ -1060,30 +1061,44 @@ func (r *raLatencyBCC) Stop() error {
 type milestone struct {
 	name string
 	at   time.Time
+	from time.Time // what the latency is relative to; zero means the BGPRouting's creation
 }
 
-// milestones returns a subnet's timestamps in reporting order.
-func milestones(route detectedRoute, pod podMeasurement, t6_convergence time.Time) []milestone {
+// latencyMs returns the milestone's latency in milliseconds, relative to its own reference or else to created.
+func (ms milestone) latencyMs(created time.Time) float64 {
+	from := created
+	if !ms.from.IsZero() {
+		from = ms.from
+	}
+	return float64(ms.at.Sub(from).Milliseconds())
+}
+
+// milestones returns a subnet's timestamps in reporting order. T6 is relative to the BGP peer removal (t6Start).
+func milestones(route detectedRoute, pod podMeasurement, t6_convergence, t6Start time.Time) []milestone {
 	ms := []milestone{
-		{"T0", route.t0_NetworkCreated},
-		{"T0_5", route.t0_5_RACreated},
-		{"T1", route.t1_Rib},
-		{"T1_5", route.t1_5_AllPeers},
-		{"T2", route.t2_Fib},
-		{"T3", route.t3_RouteTable},
-		{"T3_5", route.t3_5_AllTables},
-		{"T4", pod.t4_PodIPAssigned},
-		{"T5", pod.t5_PingSuccess},
+		{name: "T0", at: route.t0_NetworkCreated},
+		{name: "T0_5", at: route.t0_5_RACreated},
+		{name: "T1", at: route.t1_Rib},
+		{name: "T1_5", at: route.t1_5_AllPeers},
+		{name: "T2", at: route.t2_Fib},
+		{name: "T3", at: route.t3_RouteTable},
+		{name: "T3_5", at: route.t3_5_AllTables},
+		{name: "T4", at: pod.t4_PodIPAssigned},
+		{name: "T5", at: pod.t5_PingSuccess},
 	}
 	if !t6_convergence.IsZero() {
-		ms = append(ms, milestone{"T6", t6_convergence})
+		ms = append(ms, milestone{name: "T6", at: t6_convergence, from: t6Start})
 	}
 	return ms
 }
 
-// normalizeMetrics converts each subnet's timestamps into latencies relative to its BGPRouting's creation.
+// normalizeMetrics converts each subnet's timestamps into latencies relative to its BGPRouting's creation,
+// except T6, which is relative to the BGP peer removal.
 func (r *raLatencyBCC) normalizeMetrics() float64 {
 	var subnets, pings int
+	r.t6Mu.Lock()
+	t6Start := r.t6_peer_removed
+	r.t6Mu.Unlock()
 	r.Metrics.Range(func(_, value any) bool {
 		m := value.(raMetricBCC)
 		m.Latencies = map[string][]float64{}
@@ -1100,12 +1115,12 @@ func (r *raLatencyBCC) normalizeMetrics() float64 {
 			}
 
 			var recorded, missing []string
-			for _, ms := range milestones(route, pod, pod.t6_Convergence) {
+			for _, ms := range milestones(route, pod, pod.t6_Convergence, t6Start) {
 				if ms.at.IsZero() {
 					missing = append(missing, ms.name)
 					continue
 				}
-				latency := float64(ms.at.Sub(m.Timestamp).Milliseconds())
+				latency := ms.latencyMs(m.Timestamp)
 				m.Latencies[ms.name] = append(m.Latencies[ms.name], latency)
 				recorded = append(recorded, fmt.Sprintf("%s=%.0fms", ms.name, latency))
 			}
