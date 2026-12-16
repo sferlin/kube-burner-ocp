@@ -230,7 +230,7 @@ func (p *GCPCloudRouterProvider) routerPath() string {
 // If any query fails the round is reported as an error, since it is not a complete snapshot;
 // sightings from the sessions that answered are kept, so no first sighting is lost.
 func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, error) {
-	if _, _, err := p.routerStatus(ctx, "BGP session status (T1/T1.5)"); err != nil {
+	if _, _, err := p.routerStatus(ctx, "T1/T1.5 session status"); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
@@ -280,7 +280,7 @@ func (p *GCPCloudRouterProvider) GetRoutes(ctx context.Context) ([]RouteInfo, er
 		})
 	}
 	wg.Wait()
-	logQueryDurations("Learned routes (T1/T1.5)", durations)
+	logQueryDurations("T1/T1.5", durations)
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
@@ -428,7 +428,7 @@ func (p *GCPCloudRouterProvider) learnedRoutes(ctx context.Context, peer string)
 // FirstSeen is when a subnet was first programmed via any router appliance; AllSeen is set once it is
 // programmed via every one with a session up (when the last of those next hops first had it).
 func (p *GCPCloudRouterProvider) CheckRouteTables(ctx context.Context, subnets []string) (map[string]RouteTableStatus, error) {
-	status, at, err := p.routerStatus(ctx, "VPC dynamic routes (T3/T3.5)")
+	status, at, err := p.routerStatus(ctx, "T3/T3.5")
 	if err != nil {
 		return nil, err
 	}
