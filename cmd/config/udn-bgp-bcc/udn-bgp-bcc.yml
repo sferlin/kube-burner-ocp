@@ -54,3 +54,6 @@ jobs:
           maxTimeout: 10m
       - objectTemplate: pod.yml
         replicas: 1
+        inputVars:
+          # Object templates only see their inputVars, not the workload's global variables
+          pingProtocol: {{.PING_PROTOCOL}}
