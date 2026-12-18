@@ -15,6 +15,7 @@
 package measurements
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -50,5 +51,28 @@ func TestMilestoneLatencies(t *testing.T) {
 		if ms.name == "T6" {
 			t.Errorf("T6 reported without a peer removal")
 		}
+	}
+}
+
+// TestT6Pods pins that T6 probes only the pods that answered T5 and lists the others.
+func TestT6Pods(t *testing.T) {
+	r := &raLatencyBCC{}
+	answered := time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC)
+	r.podTimes.Store("40.1.0.0/16", &podMeasurement{podIP: "40.1.0.3", t5_PingSuccess: answered})
+	r.podTimes.Store("40.58.0.0/16", &podMeasurement{podIP: "40.58.0.3"})
+	r.podTimes.Store("40.2.0.0/16", &podMeasurement{podIP: "40.2.0.3", t5_PingSuccess: answered})
+	r.podTimes.Store("40.0.0.0/16", &podMeasurement{podIP: "40.0.0.3"})
+
+	pods, skipped := r.t6Pods()
+	var probed []string
+	for _, pod := range pods {
+		probed = append(probed, pod.podIP)
+	}
+	slices.Sort(probed)
+	if want := []string{"40.1.0.3", "40.2.0.3"}; !slices.Equal(probed, want) {
+		t.Errorf("probed %v, want %v", probed, want)
+	}
+	if want := []string{"40.0.0.3", "40.58.0.3"}; !slices.Equal(skipped, want) {
+		t.Errorf("skipped %v, want %v", skipped, want)
 	}
 }

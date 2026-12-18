@@ -182,7 +182,7 @@ func NewUdnBgpBCC(wh *workloads.WorkloadHelper, variant string) *cobra.Command {
 	cmd.Flags().IntVar(&pingIntervalMs, "ping-interval", 100, "Optional: milliseconds between probes of a pod that has not answered yet (T5). Probes run on a fixed schedule and a probe with no reply takes up to 1s, so spacing is never below ~1s")
 	cmd.Flags().StringSliceVar(&metricsProfiles, "metrics-profile", []string{"metrics.yml"}, "Comma separated list of metrics profiles to use")
 	cmd.Flags().StringVar(&cloudProvider, "cloud-provider", "aws", "Cloud provider: aws, azure, or gcp")
-	cmd.Flags().BoolVar(&enablePeerRemoval, "enable-peer-removal", false, "After every pod answered (T5), remove the router node label from one node, so it stops peering with the AWS or Azure Route Server or GCP Cloud Router, and measure until every pod answers again (T6). The label is not restored")
+	cmd.Flags().BoolVar(&enablePeerRemoval, "enable-peer-removal", false, "After every pod's T5 probes ended, remove the router node label from one node, so it stops peering with the AWS or Azure Route Server or GCP Cloud Router, and measure until every pod that answered T5 answers again (T6). Pods that never answered T5 are left out. The label is not restored")
 	cmd.Flags().StringVar(&peerRemovalSelector, "peer-removal-selector", "", "Labels of the BGP router nodes for --enable-peer-removal, as key=value[,key=value]. Default: spec.routerNodeSelector of the BGPCloudConfiguration named cluster, or bgp-router=true if it cannot be read")
 	cmd.Flags().IntVar(&peerRemovalDelayS, "peer-removal-delay", 30, "Seconds to wait after baseline T5 before removing a BGP peer (only used with --enable-peer-removal)")
 

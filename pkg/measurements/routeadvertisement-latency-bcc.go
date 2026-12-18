@@ -186,7 +186,8 @@ type raLatencyBCC struct {
 	informerStopCh     chan struct{} // stops the BGPRouting and pod watchers
 
 	// T6: Peer removal and convergence measurement
-	t5SuccessCount  atomic.Uint64 // pings that succeeded (T5); T6 starts once every pod answered
+	creationDone    atomic.Bool   // set by Stop: the job has created every BGPRouting and pod
+	t5SuccessCount  atomic.Uint64 // pings that succeeded (T5); T6 probes only these pods
 	t6Mu            sync.Mutex    // guards t6_peer_removed and t6_convergence
 	t6_peer_removed time.Time     // when the bgp-router label was removed
 	t6_convergence  time.Time     // when the last pod answered again after the removal
@@ -690,8 +691,10 @@ func (r *raLatencyBCC) handlePodEvent(obj any) {
 	}
 }
 
-// monitorBaselineAndTriggerRemoval waits until every pod answered (T5), then peerRemovalDelay, then removes a BGP
-// peer and probes every pod again (T6). It always ends T6 (finishT6), so Stop does not wait forever.
+// monitorBaselineAndTriggerRemoval waits until every pod's T5 probes have ended (answered or timed out), then
+// peerRemovalDelay, then removes a BGP peer and probes again the pods that answered T5 (T6). Pods that never
+// answered T5 are left out of T6, and T6 is skipped when none answered. It always ends T6 (finishT6), so Stop
+// does not wait forever.
 func (r *raLatencyBCC) monitorBaselineAndTriggerRemoval() {
 	defer r.wg.Done()
 
@@ -701,11 +704,25 @@ func (r *raLatencyBCC) monitorBaselineAndTriggerRemoval() {
 	for {
 		select {
 		case <-ticker.C:
-			desiredCount := r.subnetCount()
-			if desiredCount == 0 || r.t5SuccessCount.Load() < desiredCount {
+			// Until the job has created every object, the subnets seen so far may all be done while more are coming
+			if !r.creationDone.Load() {
 				continue
 			}
-			log.Infof("Baseline T5 complete: all %d pods reachable; removing a BGP peer in %v", desiredCount, r.peerRemovalDelay)
+			desiredCount := r.subnetCount()
+			if desiredCount == 0 || r.finishedPingCount.Load() < desiredCount {
+				continue
+			}
+			answered := r.t5SuccessCount.Load()
+			if answered == 0 {
+				log.Warnf("T6 skipped: no pod answered T5, so no BGP peer is removed")
+				r.finishT6()
+				return
+			}
+			if answered < desiredCount {
+				log.Warnf("Baseline T5 over: %d/%d pods reachable; T6 measures only those; removing a BGP peer in %v", answered, desiredCount, r.peerRemovalDelay)
+			} else {
+				log.Infof("Baseline T5 complete: all %d pods reachable; removing a BGP peer in %v", desiredCount, r.peerRemovalDelay)
+			}
 			delay := time.NewTimer(r.peerRemovalDelay)
 			select {
 			case <-delay.C:
@@ -737,16 +754,30 @@ func (r *raLatencyBCC) subnetCount() uint64 {
 	return count
 }
 
-// startT6Probing probes every pod again after the peer removal, each until it answers or maxTimeout passes.
-// A pod's T6 is its first answer; the T6 convergence (end of the blackhole window) is when the last pod answered.
-// T6 is over once every probe has ended.
-func (r *raLatencyBCC) startT6Probing() {
-	var pods []*podMeasurement
+// t6Pods returns the pods that answered T5, which T6 probes, and the sorted IPs of the pods that did not.
+func (r *raLatencyBCC) t6Pods() (pods []*podMeasurement, skipped []string) {
 	r.podTimes.Range(func(_, value any) bool {
-		pods = append(pods, value.(*podMeasurement))
+		pod := value.(*podMeasurement)
+		if pod.t5_PingSuccess.IsZero() {
+			skipped = append(skipped, pod.podIP)
+		} else {
+			pods = append(pods, pod)
+		}
 		return true
 	})
-	log.Infof("T6: probing all %d pods again after the BGP peer removal", len(pods))
+	slices.Sort(skipped)
+	return pods, skipped
+}
+
+// startT6Probing probes again, after the peer removal, every pod that answered T5, each until it answers or
+// maxTimeout passes. A pod's T6 is its first answer; the T6 convergence (end of the blackhole window) is when the
+// last of them answered. T6 is over once every probe has ended.
+func (r *raLatencyBCC) startT6Probing() {
+	pods, skipped := r.t6Pods()
+	if len(skipped) > 0 {
+		log.Warnf("T6: leaving out %d pods that never answered T5: %s", len(skipped), strings.Join(skipped, ", "))
+	}
+	log.Infof("T6: probing %d pods again after the BGP peer removal", len(pods))
 
 	var answered, ended atomic.Int64
 	total := int64(len(pods))
@@ -774,7 +805,7 @@ func (r *raLatencyBCC) startT6Probing() {
 						r.t6_convergence = now
 						removed := r.t6_peer_removed
 						r.t6Mu.Unlock()
-						log.Infof("T6_convergence: all %d pods reachable %.3f seconds after the BGP peer removal", total, now.Sub(removed).Seconds())
+						log.Infof("T6_convergence: all %d probed pods reachable %.3f seconds after the BGP peer removal", total, now.Sub(removed).Seconds())
 					}
 					return
 				}
@@ -1021,14 +1052,13 @@ func (r *raLatencyBCC) waitForCompletion(desiredCount uint64) {
 
 // waitForT6 waits, with --enable-peer-removal, until the BGP peer removal and the T6 probes are over. It does not
 // apply maxTimeout to the whole wait: the removal waits peerRemovalDelay and each T6 probe has its own maxTimeout.
-// T6 needs every pod reachable first, so it is skipped when a T5 ping failed.
+// T6 probes only the pods that answered T5, so it is skipped when none did.
 func (r *raLatencyBCC) waitForT6(desiredCount uint64) {
 	if !r.enablePeerRemoval || desiredCount == 0 {
 		return
 	}
-	if answered := r.t5SuccessCount.Load(); answered < desiredCount {
-		log.Warnf("T6 skipped: only %d/%d pods answered T5, so no BGP peer is removed", answered, desiredCount)
-		return
+	if r.t5SuccessCount.Load() == 0 {
+		return // monitorBaselineAndTriggerRemoval logs that T6 is skipped
 	}
 	log.Infof("Waiting for the BGP peer removal and T6 probes to finish")
 	<-r.t6Done
@@ -1046,6 +1076,8 @@ func (r *raLatencyBCC) Stop() error {
 		desiredCount += uint64(len(m.Subnets))
 		return true
 	})
+
+	r.creationDone.Store(true)
 
 	log.Infof("Waiting for %d routes to be detected and their pod pings to finish", desiredCount)
 	r.waitForCompletion(desiredCount)
@@ -1095,9 +1127,9 @@ func milestones(route detectedRoute, pod podMeasurement, t6_convergence, t6Start
 // normalizeMetrics converts each subnet's timestamps into latencies relative to its BGPRouting's creation,
 // except T6, which is relative to the BGP peer removal.
 func (r *raLatencyBCC) normalizeMetrics() float64 {
-	var subnets, pings int
+	var subnets, pings, t6Pods int
 	r.t6Mu.Lock()
-	t6Start := r.t6_peer_removed
+	t6Start, t6End := r.t6_peer_removed, r.t6_convergence
 	r.t6Mu.Unlock()
 	r.Metrics.Range(func(_, value any) bool {
 		m := value.(raMetricBCC)
@@ -1131,12 +1163,16 @@ func (r *raLatencyBCC) normalizeMetrics() float64 {
 		}
 		subnets += len(m.Subnets)
 		pings += len(m.Latencies["T5"])
+		t6Pods += len(m.Latencies["T6"])
 		r.NormLatencies = append(r.NormLatencies, m)
 		return true
 	})
 	log.Infof("T5 successful pings: %d/%d", pings, subnets)
-	if r.enablePeerRemoval && !r.t6_convergence.IsZero() && !r.t6_peer_removed.IsZero() {
-		duration := r.t6_convergence.Sub(r.t6_peer_removed).Seconds()
+	if r.enablePeerRemoval && !t6Start.IsZero() {
+		log.Infof("T6 measured on %d/%d pods (only pods that answered T5 are probed)", t6Pods, subnets)
+	}
+	if r.enablePeerRemoval && !t6End.IsZero() && !t6Start.IsZero() {
+		duration := t6End.Sub(t6Start).Seconds()
 		log.Infof("T6 blackhole window closed after: %.3f seconds", duration)
 		fmt.Printf("T6 blackhole window closed after: %.3f seconds\n", duration)
 	}
